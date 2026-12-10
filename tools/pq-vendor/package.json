@@ -1,0 +1,16 @@
+{
+  "name": "chainboard-pq-vendor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Builds app/assets/vendor/cbpq.js (X-Wing and Ed25519 from the noble libraries) for the chainboard web app. Not installed with the app.",
+  "scripts": {
+    "build": "node build.js",
+    "check": "node build.js --check"
+  },
+  "devDependencies": {
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1",
+    "esbuild": "0.28.2"
+  }
+}
