@@ -1,0 +1,24 @@
+{
+  "name": "chaincom-cli",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Command line for chaincom: public boards, encrypted rooms and quantum-safe messages written straight into Solana accounts",
+  "homepage": "https://chaincom.xyz",
+  "engines": {
+    "node": "^22.23.5 || ^24.22.3 || >=26.13.1"
+  },
+  "scripts": {
+    "test": "node tests/crypto-unit.js"
+  },
+  "dependencies": {
+    "@solana/kit": "8.6.0",
+    "@solana/web3.js": "1.99.0",
+    "bs58": "6.0.0",
+    "https-proxy-agent": "7.0.6",
+    "sharp": "0.35.5",
+    "ws": "8.23.0"
+  },
+  "overrides": {
+    "jayson": "5.0.0"
+  }
+}
