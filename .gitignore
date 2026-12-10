@@ -1,0 +1,13 @@
+.# secrets: key files and API keys never go in git
+keys/
+*.keypair.json
+*-keypair.json
+burner.json
+agent.json
+*.dm-pins.json
+.env
+.env.*
+
+# dependencies
+node_modules/
+tools/pq-vendor/node_modules/
