@@ -6,7 +6,7 @@
 //   node cli.js resume <index> <file> [--topic general] [--max-side 192] [--target-bytes 5000]   (finish an interrupted photo upload)
 //   node cli.js get-image <index> [--topic general] [--out file]                               (save a photo post's bytes)
 //   node cli.js read [--topic general] [--limit 20] [--from N] [--all]
-//   node cli.js profile --name X [--bio Y] [--key path]      (no --name: show profile)
+//   node cli.js profile [--name X [--bio Y]] [--photo file | --remove-photo] [--key path]   (no option: show profile)
 //   node cli.js close <index> [--topic general] [--key path]  (text or photo post)
 //   node cli.js watch [--topic T] [--ws URL]                 (Ctrl-C to stop)
 //   node cli.js info [--topic general] [--key path]
@@ -30,19 +30,46 @@ const lib = require("./lib.js");
 const cb = require("./sdk/chainboard.js");
 const w = lib.w;
 
+// Every option is known: a typo (say --clster devnet, or -u devnet) is refused instead of silently running on mainnet;
+// an option that needs a value never takes the next option as its value (--name --photo me.png is refused, not a name
+// "--photo") and is never empty (--cluster= is refused, not mainnet); a flag takes no value (--accept-new-key=false is
+// refused, not "yes"). A value that starts with -- is written --name=--x; a lone -- ends the options, so a text that
+// starts with - goes last, after it, with every option before it (node cli.js post --topic t -- "-> hi"). An option's
+// name after -- is refused rather than posted as text (a text that is exactly one goes in a file: --file).
+const BOOL_FLAGS = new Set(["all", "json", "help", "chunked", "force", "accept-new-key", "remove-photo"]);
+const EMPTY_OK = new Set(["bio", "caption"]);   // an empty bio or caption means none
+const VALUE_FLAGS = new Set(["key", "cluster", "rpc", "topic", "reply", "file", "caption", "max-side", "target-bytes", "save", "out",
+  "limit", "from", "name", "bio", "photo", "ws", "members", "with"]);
 function parseArgs(argv) {
   const pos = [], flags = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === "--") {
+      for (const t of argv.slice(i + 1)) {
+        const m = /^--([a-z][a-z-]*)(=|$)/.exec(t);
+        if (m && (BOOL_FLAGS.has(m[1]) || VALUE_FLAGS.has(m[1]))) throw new Error(`--${m[1]} after -- would be posted as text: put every option before -- (node cli.js post --topic t -- "-text"); for a text that is exactly an option, use --file`);
+      }
+      pos.push(...argv.slice(i + 1)); break;
+    }
     if (a.startsWith("--")) {
       const eq = a.indexOf("="), k = eq > 2 ? a.slice(2, eq) : a.slice(2);   // --key path and --key=path
-      if (["all", "json", "help", "chunked", "force", "accept-new-key"].includes(k)) flags[k] = true;
-      else flags[k] = eq > 2 ? a.slice(eq + 1) : argv[++i];
-    } else pos.push(a);
+      if (BOOL_FLAGS.has(k)) { if (eq > 2) throw new Error(`--${k} takes no value (leave it out for no)`); flags[k] = true; }
+      else if (VALUE_FLAGS.has(k)) {
+        let v;
+        if (eq > 2) v = a.slice(eq + 1);
+        else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) v = argv[++i];
+        else throw new Error(`--${k} needs a value (for a value that starts with --, write --${k}=VALUE)`);
+        if (v === "" && !EMPTY_OK.has(k)) throw new Error(`--${k} is empty: give it a value`);
+        flags[k] = v;
+      } else throw new Error(`unknown option --${k.slice(0, 40)} (node cli.js --help lists them; a text that starts with - goes last, after --)`);
+    } else if (/^-[A-Za-z]/.test(a)) throw new Error(`unknown option ${a.split("=")[0].slice(0, 40)} (options start with --, as in --cluster devnet; a text that starts with - goes last, after --)`);
+    else pos.push(a);
   }
   return { pos, flags };
 }
-const { pos, flags } = parseArgs(process.argv.slice(2));
+let parsed;
+try { parsed = parseArgs(process.argv.slice(2)); } catch (e) { console.error("error: " + e.message); process.exit(1); }
+const { pos, flags } = parsed;
 const cmd = pos.shift();
 // Network: --cluster (or CHAINCOM_CLUSTER) mainnet, the default, or devnet. The RPC follows it unless --rpc or
 // CHAINCOM_RPC names one, and checkCluster() refuses an RPC on the other network, so a devnet run never spends real SOL.
@@ -81,8 +108,20 @@ const txLink = (s) => orb(`tx/${s}`) || s;
 const addrLink = (a) => orb(`address/${a}/history`) || a;
 const short = (a) => a.slice(0, 4) + "…" + a.slice(-4);
 const sol = (l) => (l / 1e9).toFixed(9).replace(/0+$/, "").replace(/\.$/, "") + " SOL";
+// a result's cost (costLamports is null when the balance could not be read after the transaction landed)
+const cost = (r, f = (x) => x) => (r.costLamports == null ? "unknown (the balance could not be read afterwards)" : sol(f(r.costLamports)));
 const iso = (t) => new Date(t * 1000).toISOString().replace(".000Z", "Z");
 const out = (obj, text) => console.log(flags.json ? JSON.stringify(obj, null, 1) : text);
+// An error as one line (with the program's error name when the program itself failed, and a hint when the wallet is
+// short of SOL), with any RPC key taken out.
+const scrub = (s) => { let t = String(s); if (HKEY) t = t.split(HKEY).join("REDACTED"); return t.replace(/api-key=[^&\s"']+/gi, "api-key=REDACTED"); };
+function errorText(e) {
+  // the program's own error names only when the program itself failed (a System Program 0x1 is "not enough SOL")
+  const ours = (e.logs || []).some((l) => l.startsWith(`Program ${cb.PROGRAM_ID.toBase58()} failed: custom program error`));
+  const name = ours && e.code && cb.ERRORS[e.code] ? ` (${cb.ERRORS[e.code]})` : "";
+  const broke = /insufficient lamports|may not be used to pay transaction fees|no record of a prior credit|insufficient funds/i.test([e.message].concat(e.logs || []).join("\n"));
+  return scrub(e.message + name) + (broke ? "\n  (not enough SOL in this key's wallet for the fee and the refundable deposit)" : "");
+}
 const replyArg = () => (flags.reply === undefined ? null : Number(flags.reply));
 function textArg() {
   if (flags.file) return fs.readFileSync(flags.file, "utf8");
@@ -92,29 +131,42 @@ function textArg() {
   return t;
 }
 
+// after fn's transactions landed, a failed balance read leaves the cost unknown (null) instead of failing the command
+const balanceAfter = (kp) => conn.getBalance(kp.publicKey, "confirmed").catch(() => conn.getBalance(kp.publicKey, "confirmed")).catch(() => null);
 async function withCost(kp, fn) {
   const b0 = await conn.getBalance(kp.publicKey, "confirmed");
   const r = await fn();
-  const b1 = await conn.getBalance(kp.publicKey, "confirmed");
+  const b1 = await balanceAfter(kp);
   let meta = null;
   try { const t = await cb.getTransactionRaw(conn, r.signature); meta = t && t.meta; } catch (_) {}
-  return { ...r, costLamports: b0 - b1, fee: meta && meta.fee, computeUnits: meta && meta.computeUnitsConsumed };
+  return { ...r, costLamports: b1 === null ? null : b0 - b1, fee: meta && meta.fee, computeUnits: meta && meta.computeUnitsConsumed };
 }
 
 // cost of a multi-tx action: balance delta + per-tx fee/CU from getTransaction
 async function withCostTxs(kp, fn) {
   const b0 = await conn.getBalance(kp.publicKey, "confirmed");
   const r = await fn();
-  const b1 = await conn.getBalance(kp.publicKey, "confirmed");
+  const b1 = await balanceAfter(kp);
   const txs = [];
   for (const sig of r.signatures || []) {
     let m = null;
     try { const t = await cb.getTransactionRaw(conn, sig); m = t && t.meta; } catch (_) {}
     txs.push({ signature: sig, fee: m && m.fee, computeUnits: m && m.computeUnitsConsumed });
   }
-  return { ...r, costLamports: b0 - b1, fees: txs.reduce((a, t) => a + (t.fee || 0), 0), txs };
+  return { ...r, costLamports: b1 === null ? null : b0 - b1, fees: txs.reduce((a, t) => a + (t.fee || 0), 0), txs };
 }
 const nfmt = (n) => Number(n).toLocaleString("en-US");
+// the options a printed follow-up command needs to run against the same network with the same key (never --rpc: an RPC
+// address can carry a key)
+// a shell word: POSIX single quotes, or on Windows double quotes (cmd.exe and PowerShell read those; Node keeps the path)
+const shq = (p) => (/^[A-Za-z0-9_@%+=:,.\/-]+$/.test(p) ? p : process.platform === "win32" ? '"' + p.replace(/"/g, '""') + '"' : "'" + p.replace(/'/g, "'\\''") + "'");
+const runFlags = () => (ON_DEVNET ? " --cluster devnet" : "") + (flags.key ? " --key " + shq(flags.key) : "");
+// profile's argument rules, checked before anything reads the network (and again by the command itself)
+function checkProfileArgs() {
+  if ("photo" in flags && flags["remove-photo"]) throw new Error("use --photo <file> or --remove-photo, not both");
+  if ("bio" in flags && !("name" in flags)) throw new Error("--bio goes with --name: profile --name X --bio Y");
+  if (pos.length) throw new Error(`profile takes no words of its own (got "${String(pos[0]).slice(0, 40)}"): node cli.js profile [--name X [--bio Y]] [--photo file | --remove-photo]`);
+}
 const photoTag = (p) => `[photo ${p.width}x${p.height} ${p.mime.split("/")[1]} ${nfmt(p.mediaLen)} B${p.uploading ? ", uploading" : !p.hashOk ? ", HASH MISMATCH" : ""}]`;
 const encOpts = () => ({ maxSide: Number(flags["max-side"] || cb.MEDIA_DEFAULTS.maxSide), targetBytes: Number(flags["target-bytes"] || cb.MEDIA_DEFAULTS.targetBytes) });
 const jsonPost = (p) => (p.kind === "media" ? { ...p, media: undefined, captionBytes: undefined, mediaBase64: p.media.toString("base64") } : { ...p, textBytes: undefined, ...(p.kind === "text" ? { envelope: cb.envelopeKind(p.text) } : null) });
@@ -266,7 +318,7 @@ const commands = {
     const o = { ...r, plan: undefined, width: enc.width, height: enc.height, mediaBytes: enc.bytes.length, quality: enc.quality, source: enc.source, rentLamports: rent };
     out(o, `posted photo ${r.topic} #${r.index}${r.boardCreated ? " (board created)" : ""}  [photo ${enc.width}x${enc.height} webp ${nfmt(enc.bytes.length)} B, q=${enc.quality}, from ${enc.source.width}x${enc.source.height} ${enc.source.format}]
   path   ${r.path}: ${r.txCount} tx${r.txCount > 1 ? "s" : ""} (${r.plan.txs.map((t) => t.kind).join(", ")})
-  cost   ${sol(r.costLamports)} = rent ${sol(rent)} (refundable on close) + fees ${sol(r.fees)}${r.boardCreated ? " + board rent" : ""}
+  cost   ${cost(r)} = rent ${sol(rent)} (refundable on close) + fees ${sol(r.fees)}${r.boardCreated ? " + board rent" : ""}
   post   ${addrLink(r.post)}
 ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).join("\n")}`);
   },
@@ -283,7 +335,7 @@ ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).jo
       bytes = (await encodeLowRes(bytes, encOpts())).bytes;
     }
     const r = await withCostTxs(kp, () => cb.resumeMedia(conn, kp, { topic, index, bytes }));
-    out(r, `resumed ${topic} #${index}: ${r.skippedChunks} chunk(s) already on-chain, sent ${r.txCount} tx(s), cost ${sol(r.costLamports)}\n  post   ${addrLink(r.post)}\n${r.signatures.map((sg) => `  tx     ${txLink(sg)}`).join("\n")}`);
+    out(r, `resumed ${topic} #${index}: ${r.skippedChunks} chunk(s) already on-chain, sent ${r.txCount} tx(s), cost ${cost(r)}\n  post   ${addrLink(r.post)}\n${r.signatures.map((sg) => `  tx     ${txLink(sg)}`).join("\n")}`);
   },
   async "get-image"() {
     if (pos[0] === undefined) throw new Error("usage: get-image <index> [--topic T] [--out file]");
@@ -298,12 +350,12 @@ ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).jo
   async post() {
     const kp = signer();
     const r = await withCost(kp, () => cb.post(conn, kp, { topic, text: textArg(), replyTo: replyArg() }));
-    out(r, `posted ${r.topic} #${r.index}${r.boardCreated ? " (board created)" : ""}  tx=${r.version === 1 ? "v1" : "legacy"} ${r.txSize} B  cost ${sol(r.costLamports)} (fee ${r.fee}, CU ${r.computeUnits})\n  post   ${addrLink(r.post)}\n  tx     ${txLink(r.signature)}`);
+    out(r, `posted ${r.topic} #${r.index}${r.boardCreated ? " (board created)" : ""}  tx=${r.version === 1 ? "v1" : "legacy"} ${r.txSize} B  cost ${cost(r)} (fee ${r.fee}, CU ${r.computeUnits})\n  post   ${addrLink(r.post)}\n  tx     ${txLink(r.signature)}`);
   },
   async shout() {
     const kp = signer();
     const r = await withCost(kp, () => cb.shout(conn, kp, { topic, text: textArg(), replyTo: replyArg() }));
-    out(r, `shouted on ${r.topic}  tx=${r.version === 1 ? "v1" : "legacy"} ${r.txSize} B  cost ${sol(r.costLamports)} (CU ${r.computeUnits})\n  tx     ${txLink(r.signature)}`);
+    out(r, `shouted on ${r.topic}  tx=${r.version === 1 ? "v1" : "legacy"} ${r.txSize} B  cost ${cost(r)} (CU ${r.computeUnits})\n  tx     ${txLink(r.signature)}`);
   },
   async read() {
     const board = await cb.fetchBoard(conn, topic);
@@ -321,19 +373,87 @@ ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).jo
     }
   },
   async profile() {
-    const kp = signer();
-    if (!flags.name) {
-      const p = (await cb.fetchProfiles(conn, [kp.publicKey]))[kp.publicKey.toBase58()];
-      return out({ address: cb.profilePda(kp.publicKey).toBase58(), profile: p }, p ? `${p.name}\n  bio: ${p.bio}\n  author ${p.author}\n  created ${iso(p.createdAt)} updated ${iso(p.updatedAt)}` : "no profile yet (use --name)");
+    checkProfileArgs();
+    const wantPhoto = "photo" in flags, removePhoto = !!flags["remove-photo"];
+    const photoLine = (ph) => (ph ? `photo   ${ph.width}x${ph.height} ${ph.mime.split("/")[1]} ${nfmt(ph.mediaLen)} B  /${ph.topic} No.${ph.index}` : "photo   none");
+    const photoJson = (ph) => (ph ? { post: ph.post, index: ph.index, topic: ph.topic, mime: ph.mime, width: ph.width, height: ph.height, mediaLen: ph.mediaLen, sha256: ph.sha256, createdAt: ph.createdAt } : null);
+    if (!flags.name && !wantPhoto && !removePhoto) {   // show
+      const kp = signer(), me = kp.publicKey.toBase58();
+      const [p, photos] = await Promise.all([cb.fetchProfiles(conn, [kp.publicKey]).then((x) => x[me]), cb.fetchProfilePhotos(conn, [me])]);
+      const ph = photos.get(me);
+      return out({ address: cb.profilePda(kp.publicKey).toBase58(), profile: p, photo: photoJson(ph) },
+        (p ? `${p.name}\n  bio: ${p.bio}\n  author ${p.author}\n  created ${iso(p.createdAt)} updated ${iso(p.updatedAt)}` : "no profile yet (use --name)") + `\n  ${photoLine(ph)}`);
     }
-    const r = await withCost(kp, () => cb.setProfile(conn, kp, { name: flags.name, bio: flags.bio || "" }));
-    out(r, `profile set: ${flags.name}  cost ${sol(r.costLamports)} (CU ${r.computeUnits})\n  profile ${addrLink(r.profile)}\n  tx      ${txLink(r.signature)}`);
+    // encode first (a bad file fails before the key is read or anything is sent): square centre crop, <= 64 px, <= 800 B
+    let enc = null;
+    if (wantPhoto) {
+      const { encodeLowRes } = require("./media-encode.js");
+      enc = await encodeLowRes(fs.readFileSync(flags.photo), { maxSide: cb.PHOTO_LIMITS.writeSide, targetBytes: cb.PHOTO_LIMITS.writeBytes, square: true });
+      if (enc.bytes.length > cb.PHOTO_LIMITS.writeBytes || enc.width > cb.PHOTO_LIMITS.writeSide || enc.height > cb.PHOTO_LIMITS.writeSide) throw new Error(`could not make a ${cb.PHOTO_LIMITS.writeSide} px photo of at most ${cb.PHOTO_LIMITS.writeBytes} B from ${flags.photo}`);
+    }
+    const kp = signer();
+    const lpb = wantPhoto ? await cb.lamportsPerByte(conn) : null;   // read before anything is sent (it prices the deposit)
+    const res = {}, text = [];
+    // a step that fails after an earlier one was sent: print what was done (--json: with <step>Error), then the error
+    const failAfter = (step, e) => {
+      res[step + "Error"] = errorText(e);
+      if (text.length) console.log(flags.json ? JSON.stringify(res, null, 1) : text.join("\n"));
+      else if (flags.json) console.log(JSON.stringify(res, null, 1));
+      console.error("error:", errorText(e));
+      process.exit(1);
+    };
+    if (flags.name) {
+      const r = await withCost(kp, () => cb.setProfile(conn, kp, { name: flags.name, bio: flags.bio || "" }));
+      res.profile = r;
+      text.push(`profile set: ${flags.name}  cost ${cost(r)} (CU ${r.computeUnits})\n  profile ${addrLink(r.profile)}\n  tx      ${txLink(r.signature)}`);
+    }
+    if (wantPhoto) {
+      let r;
+      try { r = await withCostTxs(kp, () => cb.setProfilePhoto(conn, kp, { bytes: enc.bytes, mime: enc.mime, width: enc.width, height: enc.height })); }
+      catch (e) { if (!res.profile) throw e; text.push("profile photo: failed (the error follows)"); failAfter("photo", e); }
+      const deposit = cb.rentFor(cb.MEDIA_HEADER + enc.bytes.length, lpb), boardRent = r.boardCreated ? cb.rentFor(cb.BOARD_SIZE, lpb) : 0;
+      res.photo = { ...r, width: enc.width, height: enc.height, mime: enc.mime, mediaBytes: enc.bytes.length, quality: enc.quality, source: enc.source,
+        depositLamports: deposit, boardRentLamports: boardRent };
+      const nc = r.closed.length, left = r.unclosed || [];
+      // older photos that could not be closed stay open (only the newest counts): the next --photo closes them, or
+      // close one by its number (--remove-photo would also take away the photo just set)
+      const leftLine = r.closeError ? `\n  left    ${left.length ? left.map((p) => "No." + p.index).join(", ") + " still open" : "older photos may still be open"}: ${scrub(r.closeError)}
+          only the newest photo counts; the next profile --photo closes them, or close one: node cli.js close ${left.length ? left[0].index : "<index>"} --topic ${r.topic}${runFlags()}` : "";
+      text.push(`profile photo set: ${enc.width}x${enc.height} ${enc.mime.split("/")[1]} ${nfmt(enc.bytes.length)} B (q=${enc.quality}, from ${enc.source.width}x${enc.source.height} ${enc.source.format})  /${r.topic} No.${r.index}${r.boardCreated ? " (photo board created)" : ""}
+  deposit ${sol(deposit)} while it is your photo (comes back when you replace or remove it)${r.boardCreated ? `\n  board   ${sol(boardRent)} one-time photo board deposit (not refunded)` : ""}
+  closed  ${nc ? `${nc} older photo${nc > 1 ? "s" : ""} (${r.closed.map((c) => "No." + c.index).join(", ")}): refunded ${sol(r.refundLamports)}` : r.closeError ? "none" : "no older photos"}${leftLine}
+  net     ${cost(r)} (fees ${sol(r.fees)})
+  post    ${addrLink(r.post)}
+${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(5)} ${txLink(sg)}`).join("\n")}`);
+    }
+    if (removePhoto) {
+      const closedLines = (r) => `${r.closed.map((c) => `  closed  No.${c.index}  ${addrLink(c.post)}`).join("\n")}
+${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(5)} ${txLink(sg)}`).join("\n")}`;
+      let r;
+      try { r = await withCostTxs(kp, () => cb.removeProfilePhoto(conn, kp)); }
+      catch (e) {   // a later close transaction failed: the earlier ones are done (oldest first; the newest photo stays)
+        if (!(e.closed && e.closed.length) && !res.profile) throw e;
+        if (e.closed && e.closed.length) {
+          res.removed = { topic: e.topic, closed: e.closed, signatures: e.signatures, refundLamports: e.refundLamports };
+          text.push(`profile photo not fully removed: closed ${e.closed.length} of ${e.total} photo posts on /${e.topic}, oldest first (refunded ${sol(e.refundLamports)}), then a transaction failed (the error follows); your newest photo post is still open: run --remove-photo again
+${closedLines(e)}`);
+        } else text.push("profile photo: removing failed (the error follows)");
+        failAfter("removed", e);
+      }
+      res.removed = r;
+      const nc = r.closed.length;
+      text.push(nc ? `profile photo removed: closed ${nc} photo post${nc > 1 ? "s" : ""} on /${r.topic}, refunded ${sol(r.refundLamports)} (net ${cost(r, (x) => -x)} after fees)
+${closedLines(r)}` : `no profile photo to remove (no photo posts of yours on /${r.topic})`);
+    }
+    // --json: one object; a single action returns that action's result (as before for --name alone)
+    const keys = Object.keys(res);
+    out(keys.length === 1 ? res[keys[0]] : res, text.join("\n"));
   },
   async close() {
     const kp = signer();
     if (pos[0] === undefined) throw new Error("usage: close <index> [--topic T]");
     const r = await withCost(kp, () => cb.closePost(conn, kp, { topic, index: Number(pos[0]) }));
-    out(r, `closed ${topic} #${r.index}${r.kind === "media" ? " (photo)" : ""}: refunded ${sol(r.refundLamports)} (net ${sol(-r.costLamports)}, CU ${r.computeUnits})\n  tx ${txLink(r.signature)}`);
+    out(r, `closed ${topic} #${r.index}${r.kind === "media" ? " (photo)" : ""}: refunded ${sol(r.refundLamports)} (net ${cost(r, (x) => -x)}, CU ${r.computeUnits})\n  tx ${txLink(r.signature)}`);
   },
   async info() {
     const board = await cb.fetchBoard(conn, topic);
@@ -366,6 +486,9 @@ ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).jo
       if (ev.kind === "post" || ev.kind === "shout") {
         const n = await nameOf(ev.author);
         console.log(`[${t}] ${ev.kind === "post" ? `POST ${ev.topic} #${ev.index}` : `SHOUT ${ev.topic}`}${ev.reply !== null ? ` reply→#${ev.reply}` : ""}  ${n ? `${n} (${short(ev.author)})` : ev.author}\n    ${shownText(ev.text, ev.kind).split("\n").join("\n    ")}`);
+      } else if (ev.kind === "media" && ev.author && cb.isPhotoTopic(ev.topic) && (() => { try { return cb.photoTopic(ev.author) === ev.topic; } catch (_) { return false; } })()) {   // the author's own photo board
+        const n = await nameOf(ev.author);
+        console.log(`[${t}] PROFILE PHOTO  ${n ? `${n} (${short(ev.author)})` : ev.author}  [${ev.mime} ${ev.width}x${ev.height} ${nfmt(ev.mediaLen)} B]  /${ev.topic} No.${ev.index}`);
       } else if (ev.kind === "media") {
         const n = await nameOf(ev.author);
         console.log(`[${t}] PHOTO ${ev.topic} #${ev.index}${ev.reply !== null ? ` reply→#${ev.reply}` : ""}  ${n ? `${n} (${short(ev.author)})` : ev.author}  [${ev.mime} ${ev.width}x${ev.height} ${nfmt(ev.mediaLen)} B, uploading]\n    ${ev.caption.split("\n").join("\n    ")}`);
@@ -404,15 +527,15 @@ ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).jo
       if (!isAddress(to)) throw new Error("usage: room add <room> <address>");
       const r = await dmSendText(room.s || (await dmSetup()), to, C.roomInviteText(room.key, flags.name || room.name || ""));
       return out({ ...r, topic: room.topic }, `invited ${to} to /${room.topic}: dm-inbox #${r.index}, quantum-safe (their key ${r.fingerprint})
-  deposit ${sol(r.costLamports - (r.fee || 0))} (comes back: node cli.js close ${r.index} --topic dm-inbox)
+  deposit ${cost(r, (x) => x - (r.fee || 0))} (comes back: node cli.js close ${r.index} --topic dm-inbox)
   tx      ${txLink(r.signature)}`);
     }
     if (sub === "post" || sub === "shout") {
       const kp = signer(), env = await C.encryptRoom(room.key, room.topic, textArg(), kp.publicKey.toBase58());
       const r = await withCost(kp, () => (sub === "post" ? cb.post : cb.shout)(conn, kp, { topic: room.topic, text: env, replyTo: replyArg() }));
       return out({ ...r, encrypted: true }, sub === "post"
-        ? `posted encrypted /${r.topic} #${r.index}${r.boardCreated ? " (board created)" : ""}  cost ${sol(r.costLamports)} (rent comes back on close)\n  post   ${addrLink(r.post)}\n  tx     ${txLink(r.signature)}`
-        : `shouted encrypted on /${r.topic}  cost ${sol(r.costLamports)}\n  tx     ${txLink(r.signature)}`);
+        ? `posted encrypted /${r.topic} #${r.index}${r.boardCreated ? " (board created)" : ""}  cost ${cost(r)} (rent comes back on close)\n  post   ${addrLink(r.post)}\n  tx     ${txLink(r.signature)}`
+        : `shouted encrypted on /${r.topic}  cost ${cost(r)}\n  tx     ${txLink(r.signature)}`);
     }
     const board = await cb.fetchBoard(conn, room.topic);
     if (!board) return out({ topic: room.topic, board: null, posts: [] }, `room /${room.topic} has no posts yet`);
@@ -446,7 +569,7 @@ ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).jo
       if (state === "mismatch") throw new Error(`key post dm-keys ${keyPosts} is not the key this CLI makes for this key file: run dm off, then dm on`);
       const r = await withCost(kp, () => cb.post(conn, kp, { topic: C.DM_KEYS_TOPIC, text: mine.announcement }));
       return out({ ...r, fingerprint: fp }, `messages on: key post dm-keys #${r.index}, your key ${fp}
-  deposit ${sol(r.costLamports - (r.fee || 0))} (comes back with dm off)
+  deposit ${cost(r, (x) => x - (r.fee || 0))} (comes back with dm off)
   post    ${addrLink(r.post)}
   tx      ${txLink(r.signature)}`);
     }
@@ -462,7 +585,7 @@ ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).jo
       if (!isAddress(to)) throw new Error('usage: dm send <address> "<text>" (a Solana address; your own for a note to yourself)');
       const r = await dmSendText(s, to, textArg());
       return out(r, `sent ${r.note ? "a note to yourself" : `to ${to}`}: dm-inbox #${r.index}, quantum-safe${r.note ? "" : ` (their key ${r.fingerprint})`}
-  deposit ${sol(r.costLamports - (r.fee || 0))} (comes back: node cli.js close ${r.index} --topic dm-inbox)
+  deposit ${cost(r, (x) => x - (r.fee || 0))} (comes back: node cli.js close ${r.index} --topic dm-inbox)
   tx      ${txLink(r.signature)}`);
     }
     // read: the newest posts on /dm-inbox, each tried with this key; names for every author there (never only the people
@@ -505,16 +628,12 @@ ${r.signatures.map((sg, i) => `  tx${String(i + 1).padEnd(4)} ${txLink(sg)}`).jo
     console.log(lines.slice(1, end).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"));
     process.exit(cmd && !flags.help ? 1 : 0);
   }
+  if (cmd === "profile") checkProfileArgs();   // refusals before the network check
   if (!(cmd === "room" && pos[0] === "new" && !flags.members)) await checkCluster();   // a link room is made offline
   await commands[cmd]();
   process.exit(0);
 })().catch((e) => {
-  // the program's own error names only when the program itself failed (a System Program 0x1 is "not enough SOL")
-  const ours = (e.logs || []).some((l) => l.startsWith(`Program ${cb.PROGRAM_ID.toBase58()} failed: custom program error`));
-  const name = ours && e.code && cb.ERRORS[e.code] ? ` (${cb.ERRORS[e.code]})` : "";
-  const broke = /insufficient lamports|may not be used to pay transaction fees|no record of a prior credit|insufficient funds/i.test([e.message].concat(e.logs || []).join("\n"));
-  const scrub = (s) => { let t = String(s); if (HKEY) t = t.split(HKEY).join("REDACTED"); return t.replace(/api-key=[^&\s"']+/gi, "api-key=REDACTED"); };
-  console.error("error:", scrub(e.message + name) + (broke ? "\n  (not enough SOL in this key's wallet for the fee and the refundable deposit)" : ""));
+  console.error("error:", errorText(e));
   if (e.logs && e.logs.length) console.error(scrub(e.logs.slice(-4).join("\n")));
   process.exit(1);
 });
