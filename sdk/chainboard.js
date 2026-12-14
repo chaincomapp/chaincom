@@ -307,6 +307,184 @@ async function fetchProfiles(conn, authors, commitment = "confirmed") {
   return out;
 }
 
+// ---------- profile photos (no program change: a photo post on the address's own photo board) ----------
+// Topic T(A) = "p" + base32lower(SHA-256(utf8("chaincom/photo/v1") || A's 32 public-key bytes)).slice(0, 31): 32 chars,
+// PHOTO_TOPIC_RE. It never matches a room topic (/^r[a-z2-7]{31}$/), dm-inbox or dm-keys.
+// A's profile photo is the NEWEST VALID photo post on T(A) AUTHORED BY A (anyone can post on T(A); those never count).
+// Valid = owned by the program, decodes as CBMEDIA1, its board field is boardPda(T(A)), its index field is n and its
+// address is postPda(board, n), author A, state complete, sha256(media) = the committed hash, mime webp/jpeg/png,
+// width and height <= readMaxSide, mediaLen <= readMaxBytes. (The web app also runs its image check; the SDK does not.)
+// Writers: square, <= writeSide px, <= writeBytes, no caption, no reply, one transaction; then close the older ones.
+const PHOTO_TOPIC_LABEL = "chaincom/photo/v1";
+const PHOTO_TOPIC_RE = /^p[a-z2-7]{31}$/;
+const PHOTO_LIMITS = Object.freeze({ readMaxSide: 128, readMaxBytes: 2048, writeSide: 64, writeBytes: 800, scan: 4 });
+const PHOTO_MIMES = new Set(["image/webp", "image/jpeg", "image/png"]);
+const B32 = "abcdefghijklmnopqrstuvwxyz234567";
+// RFC 4648 base32, lowercase, no padding, MSB-first (the same encoder as the web app's cbcrypto b32Encode)
+function b32Encode(bytes) {
+  let out = "", acc = 0, bits = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    acc = (acc << 8) | bytes[i]; bits += 8;
+    while (bits >= 5) { bits -= 5; out += B32[(acc >> bits) & 31]; }
+    acc &= (1 << bits) - 1;
+  }
+  if (bits > 0) out += B32[(acc << (5 - bits)) & 31];
+  return out;
+}
+const photoTopic = (address) => "p" + b32Encode(sha256(Buffer.concat([Buffer.from(PHOTO_TOPIC_LABEL, "utf8"), pk(address).toBuffer()]))).slice(0, 31);
+const isPhotoTopic = (t) => typeof t === "string" && PHOTO_TOPIC_RE.test(t);
+const photoBoardPda = (address) => boardPda(photoTopic(address));
+// The reader rules for one candidate account at index n on A's photo board; returns the decoded post or null.
+function validPhoto(info, { postAddress, board, index, author }) {
+  if (!owned(info)) return null;
+  const m = decodeMedia(info.data);
+  if (!m || m.board !== board || m.index !== index || m.author !== author || !m.complete || !m.hashOk) return null;
+  if (postPda(board, index).toBase58() !== postAddress) return null;
+  if (!PHOTO_MIMES.has(m.mime) || m.width > PHOTO_LIMITS.readMaxSide || m.height > PHOTO_LIMITS.readMaxSide || m.mediaLen > PHOTO_LIMITS.readMaxBytes) return null;
+  return m;
+}
+const photoInfo = (m, postAddress, topic, lamports) => ({ post: postAddress, index: m.index, topic, mime: m.mime, width: m.width, height: m.height,
+  mediaLen: m.mediaLen, sha256: m.sha256, bytes: m.media, author: m.author, createdAt: m.createdAt, lamports });
+// Every photo post (CBMEDIA1) on `board` written by `author`, through getProgramAccounts (memcmp on the discriminator,
+// the board field and the author field). Returns [{address, info}].
+async function photoAccountsBy(conn, board, author, commitment = "confirmed") {
+  const res = await conn.getProgramAccounts(PROGRAM_ID, { commitment, filters: [
+    { memcmp: { offset: 0, bytes: B58.encode(DISC.media) } },
+    { memcmp: { offset: 10, bytes: pk(board).toBase58() } },
+    { memcmp: { offset: 50, bytes: pk(author).toBase58() } }] });
+  return res.map((r) => ({ address: r.pubkey.toBase58(), info: r.account }));
+}
+// Profile photos of many addresses at once (lookup: boards, then the newest `scan` posts of each, then a
+// getProgramAccounts fallback only for a board with more than `scan` posts where none of those passed).
+// Returns Map(address base58 -> {post, index, topic, mime, width, height, mediaLen, sha256, bytes, author, createdAt,
+// lamports} | null). Inputs that are not addresses map to null under their own string.
+async function fetchProfilePhotos(conn, addresses, { scan = PHOTO_LIMITS.scan, commitment = "confirmed" } = {}) {
+  const out = new Map(), uniq = [];
+  for (const a of addresses || []) {
+    let s;
+    try { s = pk(a).toBase58(); } catch (_) { out.set(String(a), null); continue; }
+    if (!out.has(s)) { out.set(s, null); uniq.push(s); }
+  }
+  if (!uniq.length) return out;
+  scan = Math.max(1, Math.floor(Number(scan) || PHOTO_LIMITS.scan));
+  const topics = uniq.map(photoTopic), boards = topics.map((t) => boardPda(t));
+  const binfos = await getMultiple(conn, boards, commitment);
+  const cands = [], keys = [], deep = [];
+  uniq.forEach((a, i) => {
+    const b = owned(binfos[i]) ? decodeBoard(binfos[i].data) : null;
+    if (!b || b.topic !== topics[i] || b.postCount < 1) return;
+    const board = boards[i].toBase58();
+    const job = { a, i, board, postCount: b.postCount, from: keys.length };
+    for (let n = b.postCount - 1; n >= Math.max(0, b.postCount - scan); n--) { const k = postPda(board, n); cands.push({ job, n, k: k.toBase58() }); keys.push(k); }
+    job.to = keys.length;
+    deep.push(job);
+  });
+  const pinfos = keys.length ? await getMultiple(conn, keys, commitment) : [];
+  for (const job of deep) {
+    let hit = null;
+    for (let j = job.from; j < job.to && !hit; j++) {   // newest first
+      const c = cands[j], m = validPhoto(pinfos[j], { postAddress: c.k, board: job.board, index: c.n, author: job.a });
+      if (m) hit = photoInfo(m, c.k, topics[job.i], pinfos[j].lamports);
+    }
+    if (!hit && job.postCount > scan) {
+      // someone may have flooded T(A) with their own posts: find A's own ones directly, take the highest valid index
+      // (a provider without getProgramAccounts, or a refused call, means no photo here, as on the site)
+      let best = null, mine = [];
+      try { mine = await photoAccountsBy(conn, job.board, job.a, commitment); } catch (_) { mine = []; }
+      for (const { address, info } of mine) {
+        let idx;
+        try { idx = Number(Buffer.from(info.data).readBigUInt64LE(42)); } catch (_) { continue; }
+        if (best && idx <= best.m.index) continue;
+        const m = validPhoto(info, { postAddress: address, board: job.board, index: idx, author: job.a });
+        if (m) best = { m, address, lamports: info.lamports };
+      }
+      if (best) hit = photoInfo(best.m, best.address, topics[job.i], best.lamports);
+    }
+    out.set(job.a, hit);
+  }
+  return out;
+}
+// Every photo post the address wrote on its own photo board (complete or not, valid or not), newest first:
+// [{post, index, topic, lamports, complete, displayable, mime, width, height, mediaLen, sha256, createdAt}].
+async function listOwnPhotos(conn, address, { commitment = "confirmed" } = {}) {
+  const a = pk(address).toBase58(), topic = photoTopic(a), board = boardPda(topic).toBase58();
+  const binfo = await conn.getAccountInfo(pk(board), commitment);
+  if (!owned(binfo) || !decodeBoard(binfo.data)) return [];
+  const list = [];
+  for (const { address: post, info } of await photoAccountsBy(conn, board, a, commitment)) {
+    if (!owned(info)) continue;
+    const m = decodeMedia(info.data);
+    if (!m || m.board !== board || m.author !== a || postPda(board, m.index).toBase58() !== post) continue;
+    list.push({ post, index: m.index, topic, lamports: info.lamports, complete: m.complete, displayable: m.displayable, mime: m.mime,
+      width: m.width, height: m.height, mediaLen: m.mediaLen, sha256: m.sha256, createdAt: m.createdAt });
+  }
+  return list.sort((x, y) => y.index - x.index);
+}
+// Close own posts (ClosePost) packed into as few legacy transactions as fit, in the order given. posts: [{post, index,
+// lamports}]. Returns {closed: [{post, index, refundLamports, signature}], signatures, refundLamports}. When a later
+// transaction fails, the error carries what the earlier ones closed (e.closed, e.signatures, e.refundLamports).
+async function closePostsPacked(conn, signer, posts, opts = {}) {
+  const groups = [], probe = { blockhash: w.PublicKey.default.toBase58() };
+  let cur = [];
+  for (const p of posts) {
+    const next = [...cur, p];
+    let size;   // web3.js refuses to serialize a legacy tx over 1232 B: that also means "does not fit"
+    try { size = buildLegacy(signer, next.map((x) => closePostIx({ author: signer.publicKey, post: x.post })), probe).size; } catch (_) { size = Infinity; }
+    if (size > LEGACY_TX_LIMIT && cur.length) { groups.push(cur); cur = [p]; } else cur = next;
+  }
+  if (cur.length) groups.push(cur);
+  const closed = [], signatures = [], refund = () => closed.reduce((s, x) => s + (x.refundLamports || 0), 0);
+  for (const g of groups) {
+    let r;
+    try { r = await sendIxs(conn, signer, g.map((x) => closePostIx({ author: signer.publicKey, post: x.post })), { ...opts, legacyOnly: true }); }
+    catch (e) { e.closed = closed.slice(); e.signatures = signatures.slice(); e.refundLamports = refund(); throw e; }
+    signatures.push(r.signature);
+    for (const x of g) closed.push({ post: x.post, index: x.index, refundLamports: x.lamports, signature: r.signature });
+  }
+  return { closed, signatures, refundLamports: refund() };
+}
+// Set the signer's profile photo: one photo post on T(me) (Begin + Write(all) + Finalize in one transaction), then
+// close the signer's older photo posts there. The photo must pass the reader rules (webp/jpeg/png, <= readMaxSide px,
+// <= readMaxBytes); the site and CLI send a square <= writeSide px, <= writeBytes.
+// Returns {post, index, topic, board, boardCreated, path, mediaLen, sha256, signatures (upload + closes),
+// uploadSignatures, closed: [{post, index, refundLamports, signature}], refundLamports, closeError?, unclosed?}. When
+// closing fails, the new photo is still set: closeError says why and unclosed lists the older posts left open
+// ([{post, index}]; only the newest photo counts, and the next set closes them).
+async function setProfilePhoto(conn, signer, { bytes, mime = "image/webp", width, height, onProgress, ...opts } = {}) {
+  const media = Buffer.from(bytes || []);
+  if (!PHOTO_MIMES.has(String(mime).toLowerCase())) throw new Error(`a profile photo must be image/webp, image/jpeg or image/png (got ${JSON.stringify(mime)})`);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > PHOTO_LIMITS.readMaxSide || height > PHOTO_LIMITS.readMaxSide)
+    throw new Error(`a profile photo must be 1..${PHOTO_LIMITS.readMaxSide} px on each side (got ${width}x${height})`);
+  if (media.length < 1 || media.length > PHOTO_LIMITS.readMaxBytes) throw new Error(`a profile photo must be 1..${PHOTO_LIMITS.readMaxBytes} bytes (got ${media.length})`);
+  const me = signer.publicKey.toBase58(), topic = photoTopic(me);
+  const r = await postMedia(conn, signer, { ...opts, topic, bytes: media, mime, width, height, caption: "", replyTo: null, forceChunked: false, onProgress });
+  const res = { post: r.post, index: r.index, topic, board: r.board, boardCreated: r.boardCreated, path: r.path, txCount: r.txCount, version: r.version,
+    mediaLen: r.mediaLen, sha256: r.sha256, signature: r.signature, uploadSignatures: [...r.signatures], signatures: [...r.signatures], closed: [], refundLamports: 0 };
+  let older = null;
+  try {
+    older = (await listOwnPhotos(conn, me)).filter((p) => p.index < r.index);
+    if (older.length) {
+      const c = await closePostsPacked(conn, signer, older, opts);
+      res.closed = c.closed; res.refundLamports = c.refundLamports; res.signatures.push(...c.signatures);
+    }
+  } catch (e) {   // the new photo is set; what was closed before the failure is reported, the rest stays open
+    res.closeError = e.message;
+    if (Array.isArray(e.closed)) { res.closed = e.closed; res.refundLamports = e.refundLamports || 0; res.signatures.push(...(e.signatures || [])); }
+    if (older) { const done = new Set(res.closed.map((c) => c.post)); res.unclosed = older.filter((p) => !done.has(p.post)).map((p) => ({ post: p.post, index: p.index })); }
+  }
+  return res;
+}
+// Close every photo post the signer wrote on its own photo board, oldest first (a failure part way through leaves the
+// newest photo in place, never an older one back on show). Returns {topic, closed, signatures, refundLamports}; a failed
+// transaction throws with e.topic, e.total (photo posts found) and what was closed before it (e.closed, e.signatures,
+// e.refundLamports).
+async function removeProfilePhoto(conn, signer, opts = {}) {
+  const topic = photoTopic(signer.publicKey), own = await listOwnPhotos(conn, signer.publicKey);
+  if (!own.length) return { topic, closed: [], signatures: [], refundLamports: 0 };
+  try { return { topic, ...(await closePostsPacked(conn, signer, own.slice().reverse(), opts)) }; }
+  catch (e) { e.topic = topic; e.total = own.length; throw e; }
+}
+
 // ---------- logs ----------
 const LOG = "Program log: ";
 const HDR_POST = /^chainboard:post ([a-z0-9_-]{1,32}) #(\d+) reply=(\d+|-)$/;
@@ -845,4 +1023,5 @@ module.exports = {
   buildV1, buildLegacy, sendIxs, sendWire,
   estimateCost, rentFor, lamportsPerByte, maxPostTextBytes, maxShoutTextBytes,
   legacyTxSize, maxLegacyPostTextBytes, maxLegacyShoutTextBytes, watch, emittingPostAccount, MAX_MEDIA_RESERVE,
+  PHOTO_TOPIC_RE, PHOTO_LIMITS, photoTopic, isPhotoTopic, photoBoardPda, fetchProfilePhotos, listOwnPhotos, setProfilePhoto, removeProfilePhoto,
 };
