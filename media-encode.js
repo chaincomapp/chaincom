@@ -1,5 +1,7 @@
 // Low-res photo encoder for CHAINBOARD photo posts (Node, uses the sharp npm package).
-// encodeLowRes(input, {maxSide=192, targetBytes=5000}) -> {bytes, width, height, quality, mime:"image/webp", ...}
+// encodeLowRes(input, {maxSide=192, targetBytes=5000, square=false}) -> {bytes, width, height, quality, mime:"image/webp", ...}
+//   - square: true (profile photos) crops the centre square of the shorter side and scales it to at most maxSide px
+//     (fit "cover", position "centre", never upscaled); the default (false) keeps the whole picture (fit "inside").
 //   - auto-rotates (EXIF), downscales so the longest side <= maxSide (never upscales), strips ALL metadata (EXIF/GPS/ICC),
 //   - binary-searches the WebP quality for the largest output <= targetBytes; if even quality 1 is too big it shrinks the
 //     longest side by 15% and searches again. Deterministic for the same input + options (resume relies on that).
@@ -21,7 +23,7 @@ function sniffImageType(b) {
   return null;
 }
 
-async function encodeLowRes(input, { maxSide = 192, targetBytes = 5000, minQuality = 1, maxQuality = 92, effort = 6 } = {}) {
+async function encodeLowRes(input, { maxSide = 192, targetBytes = 5000, minQuality = 1, maxQuality = 92, effort = 6, square = false } = {}) {
   const sharp = require("sharp");
   if (!Number.isInteger(targetBytes) || targetBytes < 64 || targetBytes > MAX_MEDIA) throw new Error(`target bytes must be 64..${MAX_MEDIA}`);
   if (!Number.isInteger(maxSide) || maxSide < 8 || maxSide > 4096) throw new Error("max side must be 8..4096");
@@ -33,9 +35,15 @@ async function encodeLowRes(input, { maxSide = 192, targetBytes = 5000, minQuali
   // sharp must agree with the sniffed type (it reports AVIF as heif with av1 compression).
   const agrees = type === "avif" ? src.format === "heif" && src.compression === "av1" : src.format === type;
   if (!agrees) throw new Error(`the file starts like ${type} but decodes as ${src.format}; use a plain ${ACCEPTED} file`);
-  let side = maxSide, tries = 0;
+  // square (profile photos): a centre crop of the shorter side, at most maxSide px and never upscaled. EXIF orientations
+  // 5-8 swap width and height, but the shorter side is the same either way.
+  const shortSide = Math.min(src.width || 0, src.height || 0);
+  if (square && !(shortSide >= 1)) throw new Error("cannot read the image size");
+  let side = square ? Math.min(maxSide, shortSide) : maxSide, tries = 0;
   for (;;) {
-    const base = sharp(input).rotate().resize({ width: side, height: side, fit: "inside", withoutEnlargement: true });
+    const base = square
+      ? sharp(input).rotate().resize({ width: side, height: side, fit: "cover", position: "centre" })
+      : sharp(input).rotate().resize({ width: side, height: side, fit: "inside", withoutEnlargement: true });
     const enc = (q) => base.clone().webp({ quality: q, effort, smartSubsample: true }).toBuffer({ resolveWithObject: true });
     let lo = minQuality, hi = maxQuality, best = null;
     while (lo <= hi) {
@@ -46,10 +54,11 @@ async function encodeLowRes(input, { maxSide = 192, targetBytes = 5000, minQuali
     }
     if (best) {
       return { bytes: best.r.data, width: best.r.info.width, height: best.r.info.height, quality: best.q, mime: "image/webp",
-        maxSide: side, targetBytes, encodeTries: tries, source: { width: src.width, height: src.height, format: src.format } };
+        maxSide: side, targetBytes, encodeTries: tries, source: { width: src.width, height: src.height, format: src.format },
+        ...(square ? { square: true } : null) };
     }
     side = Math.floor(side * 0.85);
-    if (side < 8) throw new Error(`cannot fit the image into ${targetBytes} bytes`);
+    if (side < (square ? 1 : 8)) throw new Error(`cannot fit the image into ${targetBytes} bytes`);
   }
 }
 
